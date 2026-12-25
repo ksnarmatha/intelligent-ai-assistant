@@ -1,9 +1,13 @@
 
 import os
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 from google import genai
+
+from app.database import get_db
+from app.models import Conversation
 
 load_dotenv()
 
@@ -33,22 +37,46 @@ def home():
 
 
 @app.post("/ask")
-def ask_ai(request: QuestionRequest):
+def ask_ai(
+    request: QuestionRequest,
+    db: Session = Depends(get_db)
+):
     try:
         response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
+            model="gemini-3.5-flash",
             contents=request.question
         )
 
-        return {
-            "question": request.question,
-            "answer": response.text
-        }
+        answer = response.text
 
     except Exception as e:
         print("GEMINI ERROR:", repr(e))
         raise HTTPException(
             status_code=500,
-            detail="Unable to generate an AI response. Check your API configuration and try again."
-        ) from e
+            detail="Unable to generate AI response."
+        )
 
+    try:
+        conversation = Conversation(
+            question=request.question,
+            answer=answer
+        )
+
+        db.add(conversation)
+        db.commit()
+        db.refresh(conversation)
+
+        return {
+            "id": conversation.id,
+            "question": conversation.question,
+            "answer": conversation.answer,
+            "created_at": conversation.created_at
+        }
+
+    except Exception as e:
+        db.rollback()
+        print("DATABASE ERROR:", repr(e))
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to save conversation."
+        )
