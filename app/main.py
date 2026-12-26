@@ -1,84 +1,260 @@
-
+import logging
 import os
-from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Depends, Query
-from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from http import HTTPStatus
+from typing import NoReturn
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from google import genai
+from google.genai.errors import APIError as GeminiAPIError
+from httpx import TimeoutException, TransportError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
+from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.database import get_db
 from app.models import Conversation
+from app.schemas import ErrorResponse, QuestionRequest, ValidationIssue
 
-
-# Load environment variables
-load_dotenv()
+# Logging configuration
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
+)
+logger = logging.getLogger(__name__)
 
 
 # Initialize FastAPI application
 app = FastAPI(
     title="Intelligent AI Assistant",
     description="A Gemini-powered AI assistant API",
-    version="1.0.0"
+    version="1.0.0",
 )
+
+
+# Standardized error response
+def error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    details: list[ValidationIssue] | None = None,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+
+    payload = ErrorResponse(
+        error={"code": code, "message": message, "details": details}
+    )
+
+    return JSONResponse(
+        status_code=status_code,
+        content=payload.model_dump(exclude_none=True),
+        headers=headers,
+    )
+
+
+# HTTP error code mapping
+def http_error_code(status_code: int) -> str:
+    return {
+        400: "bad_request",
+        401: "unauthorized",
+        403: "forbidden",
+        404: "not_found",
+        409: "conflict",
+        422: "validation_error",
+        429: "too_many_requests",
+        500: "internal_error",
+        502: "bad_gateway",
+        503: "service_unavailable",
+        504: "gateway_timeout",
+    }.get(status_code, "http_error")
+
+
+# HTTP error message
+def http_error_message(status_code: int) -> str:
+    try:
+        return HTTPStatus(status_code).phrase
+    except ValueError:
+        return "Request failed."
+
+
+# Request validation exception handler
+@app.exception_handler(RequestValidationError)
+async def request_validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+
+    details = [
+        ValidationIssue(
+            field=[str(part) for part in error["loc"]],
+            type=error["type"],
+            message=error["msg"],
+        )
+        for error in exc.errors()
+    ]
+
+    return error_response(
+        status_code=422,
+        code="validation_error",
+        message="Request validation failed.",
+        details=details,
+    )
+
+
+# HTTP exception handler
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(
+    request: Request, exc: StarletteHTTPException
+) -> JSONResponse:
+
+    message = (
+        exc.detail
+        if isinstance(exc.detail, str)
+        else http_error_message(exc.status_code)
+    )
+
+    return error_response(
+        status_code=exc.status_code,
+        code=http_error_code(exc.status_code),
+        message=message,
+        headers=exc.headers,
+    )
+
+
+# Global SQLAlchemy exception handler
+@app.exception_handler(SQLAlchemyError)
+async def sqlalchemy_exception_handler(
+    request: Request, exc: SQLAlchemyError
+) -> JSONResponse:
+
+    logger.error("Unhandled database error (%s)", type(exc).__name__)
+
+    if isinstance(exc, IntegrityError):
+        return error_response(
+            status_code=409,
+            code="database_conflict",
+            message="Database rejected the requested change.",
+        )
+
+    if isinstance(exc, OperationalError):
+        return error_response(
+            status_code=503,
+            code="database_unavailable",
+            message="Database is temporarily unavailable.",
+        )
+
+    return error_response(
+        status_code=500,
+        code="database_error",
+        message="Unable to complete the database operation.",
+    )
+
+
+# Global unexpected exception handler
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+
+    logger.error("Unhandled application error (%s)", type(exc).__name__)
+
+    return error_response(
+        status_code=500, code="internal_error", message="An unexpected error occurred."
+    )
 
 
 # Initialize Gemini API
 api_key = os.getenv("GEMINI_API_KEY")
 
 if not api_key:
-    raise ValueError("Gemini API key not found in .env file")
+    raise ValueError("GEMINI_API_KEY environment variable is required")
 
 client = genai.Client(api_key=api_key)
 
 
-# Request schema
-class QuestionRequest(BaseModel):
-    question: str
+# Database error handling
+def raise_database_http_exception(db: Session, error: SQLAlchemyError) -> NoReturn:
+
+    db.rollback()
+
+    logger.error("Database operation failed (%s)", type(error).__name__)
+
+    if isinstance(error, IntegrityError):
+        raise HTTPException(
+            status_code=409, detail="Database rejected the requested change."
+        ) from error
+
+    if isinstance(error, OperationalError):
+        raise HTTPException(
+            status_code=503, detail="Database is temporarily unavailable."
+        ) from error
+
+    raise HTTPException(
+        status_code=500, detail="Unable to complete the database operation."
+    ) from error
 
 
 # Home endpoint
 @app.get("/")
 def home():
-    return {
-        "message": "Intelligent AI Assistant is running successfully!"
-    }
+    return {"message": "Intelligent AI Assistant is running successfully!"}
 
 
 # Ask AI endpoint
 @app.post("/ask")
-def ask_ai(
-    request: QuestionRequest,
-    db: Session = Depends(get_db)
-):
+def ask_ai(request: QuestionRequest, db: Session = Depends(get_db)):  # noqa: B008
+
     try:
         response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=request.question
+            model="gemini-3.5-flash-lite", contents=request.question
         )
 
         answer = response.text
 
         if not answer:
             raise HTTPException(
-                status_code=500,
-                detail="Gemini returned an empty response."
+                status_code=502, detail="Gemini returned an empty response."
             )
 
     except HTTPException:
         raise
 
-    except Exception as e:
-        print("GEMINI ERROR:", repr(e))
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to generate AI response."
-        )
+    except GeminiAPIError as e:
+        logger.warning("Gemini API returned status %s", e.code)
 
+        if e.code in (408, 504):
+            status_code = 504
+            detail = "Gemini request timed out."
+
+        elif e.code == 429:
+            status_code = 429
+            detail = "Gemini API rate limit exceeded. Please try again later."
+
+        else:
+            status_code = 502
+            detail = "Unable to generate AI response."
+
+        raise HTTPException(status_code=status_code, detail=detail) from e
+
+    except TimeoutException as e:
+        logger.warning("Gemini request timed out")
+
+        raise HTTPException(status_code=504, detail="Gemini request timed out.") from e
+
+    except TransportError as e:
+        logger.warning("Gemini transport failed (%s)", type(e).__name__)
+
+        raise HTTPException(
+            status_code=503, detail="Gemini service is temporarily unavailable."
+        ) from e
+
+    except Exception as e:
+        logger.exception("Unexpected Gemini failure")
+
+        raise HTTPException(
+            status_code=500, detail="Unable to generate AI response."
+        ) from e
+
+    # Save conversation in PostgreSQL
     try:
-        conversation = Conversation(
-            question=request.question,
-            answer=answer
-        )
+        conversation = Conversation(question=request.question, answer=answer)
 
         db.add(conversation)
         db.commit()
@@ -88,16 +264,11 @@ def ask_ai(
             "id": conversation.id,
             "question": conversation.question,
             "answer": conversation.answer,
-            "created_at": conversation.created_at
+            "created_at": conversation.created_at,
         }
 
-    except Exception as e:
-        db.rollback()
-        print("DATABASE ERROR:", repr(e))
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to save conversation."
-        )
+    except SQLAlchemyError as e:
+        raise_database_http_exception(db, e)
 
 
 # Get all conversations with pagination
@@ -105,15 +276,20 @@ def ask_ai(
 def get_conversations(
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=10, ge=1, le=100),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),  # noqa: B008
 ):
-    conversations = (
-        db.query(Conversation)
-        .order_by(Conversation.created_at.desc())
-        .offset(skip)
-        .limit(limit)
-        .all()
-    )
+
+    try:
+        conversations = (
+            db.query(Conversation)
+            .order_by(Conversation.created_at.desc())
+            .offset(skip)
+            .limit(limit)
+            .all()
+        )
+
+    except SQLAlchemyError as e:
+        raise_database_http_exception(db, e)
 
     return conversations
 
@@ -122,17 +298,19 @@ def get_conversations(
 @app.get("/conversations/{conversation_id}")
 def get_conversation(
     conversation_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),  # noqa: B008
 ):
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
+
+    try:
+        conversation = (
+            db.query(Conversation).filter(Conversation.id == conversation_id).first()
+        )
+
+    except SQLAlchemyError as e:
+        raise_database_http_exception(db, e)
 
     if conversation is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Conversation not found"
-        )
+        raise HTTPException(status_code=404, detail="Conversation not found")
 
     return conversation
 
@@ -141,22 +319,21 @@ def get_conversation(
 @app.delete("/conversations/{conversation_id}")
 def delete_conversation(
     conversation_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),  # noqa: B008
 ):
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
 
-    if conversation is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Conversation not found"
+    try:
+        conversation = (
+            db.query(Conversation).filter(Conversation.id == conversation_id).first()
         )
 
-    db.delete(conversation)
-    db.commit()
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
 
-    return {
-        "message": "Conversation deleted successfully",
-        "id": conversation_id
-    }
+        db.delete(conversation)
+        db.commit()
+
+    except SQLAlchemyError as e:
+        raise_database_http_exception(db, e)
+
+    return {"message": "Conversation deleted successfully", "id": conversation_id}
