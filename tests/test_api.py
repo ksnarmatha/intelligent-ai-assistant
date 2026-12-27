@@ -18,7 +18,8 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app import main
 from app.database import get_db
-from app.models import Conversation
+from app.models import Conversation, User
+from app.security import get_current_active_user
 
 
 class APIErrorHandlingTests(unittest.TestCase):
@@ -29,6 +30,12 @@ class APIErrorHandlingTests(unittest.TestCase):
             yield self.db
 
         main.app.dependency_overrides[get_db] = override_get_db
+        main.app.dependency_overrides[get_current_active_user] = lambda: User(
+            id=1,
+            email="test@example.com",
+            hashed_password="not-used",
+            is_active=True,
+        )
         self.client = TestClient(main.app, raise_server_exceptions=False)
 
     def tearDown(self):
@@ -156,6 +163,9 @@ class APIErrorHandlingTests(unittest.TestCase):
             "generate_content",
             return_value=SimpleNamespace(text="answer"),
         ):
+            self.db.refresh.side_effect = lambda instance: setattr(
+                instance, "created_at", datetime.now(UTC)
+            )
             response = self.client.post("/ask", json={"question": "hello"})
 
         self.assertEqual(response.status_code, 200)
@@ -185,7 +195,7 @@ class APIErrorHandlingTests(unittest.TestCase):
             created_at=datetime.now(UTC),
         )
         query = self.db.query.return_value
-        query.order_by.return_value.offset.return_value.limit.return_value.all.return_value = [
+        query.filter.return_value.order_by.return_value.offset.return_value.limit.return_value.all.return_value = [
             conversation
         ]
 
@@ -193,8 +203,12 @@ class APIErrorHandlingTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()[0]["id"], 1)
-        query.order_by.return_value.offset.assert_called_once_with(1)
-        query.order_by.return_value.offset.return_value.limit.assert_called_once_with(2)
+        query.filter.return_value.order_by.return_value.offset.assert_called_once_with(
+            1
+        )
+        query.filter.return_value.order_by.return_value.offset.return_value.limit.assert_called_once_with(
+            2
+        )
 
     def test_invalid_pagination_returns_422(self):
         for query in ("skip=-1", "limit=0", "limit=101"):

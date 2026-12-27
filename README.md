@@ -4,6 +4,7 @@ A Gemini-powered AI Assistant API built with Python, FastAPI, PostgreSQL, and Do
 ## Features
 
 - Generate AI responses using the Google Gemini API.
+- Register users and authenticate protected API requests with JWT access tokens.
 - Store conversations in PostgreSQL.
 - List conversations with pagination.
 - Retrieve a conversation by ID.
@@ -33,12 +34,20 @@ intelligent-ai-assistant/
 |   |-- database.py
 |   |-- main.py
 |   |-- models.py
+|   |-- security.py
 |   `-- schemas.py
 |-- tests/
+|   |-- test_auth.py
+|   |-- test_auth_integration.py
 |   |-- test_api.py
+|   |-- test_migrations.py
 |   `-- test_schemas.py
+|-- migrations/
+|   `-- versions/
+|       `-- 0001_auth_user_ownership.py
 |-- .dockerignore
 |-- .gitignore
+|-- alembic.ini
 |-- compose.yaml
 |-- Dockerfile
 |-- requirements.txt
@@ -66,8 +75,12 @@ DB_PASSWORD=your_database_password
 DB_HOST=localhost
 DB_PORT=5432
 DB_NAME=intelligent_ai_assistant
+JWT_SECRET_KEY=replace_with_a_generated_secret
+JWT_ALGORITHM=HS256
+ACCESS_TOKEN_EXPIRE_MINUTES=30
 ```
 Never commit `.env` or share its secret values. It is excluded by `.gitignore` and `.dockerignore`.
+Generate a strong JWT key locally (for example, `python -c "import secrets; print(secrets.token_urlsafe(48))"`) and use the result for `JWT_SECRET_KEY`. Do not use the example placeholder as a real key.
 
 # Run with Docker (Recommended)
 Docker Compose runs the FastAPI application and PostgreSQL database as separate containers.
@@ -87,22 +100,15 @@ docker compose ps
 ```
 Both services should eventually report `healthy`.
 
-### 3. Create the database table
-The PostgreSQL database and user are initialized automatically by the PostgreSQL container.
+### 3. Apply database migrations
+After PostgreSQL is healthy, the API container applies Alembic migrations before starting Uvicorn. The migration creates the users table and adds a nullable `user_id` foreign key to existing conversations without deleting conversation rows. Legacy conversations with no owner remain inaccessible to authenticated users.
 
-The API container can start before the application table exists because its health check only verifies that the API is responding.
-
-Before using the `/ask` or `/conversations` endpoints, create the `conversations` table manually using the command below. Database migrations are not currently configured.
-
-Run the following in PowerShell:
+To apply migrations manually from the project root (for example, during local development), run:
 
 ```
-$dbUser = (Get-Content .env | Where-Object { $_ -match '^DB_USER=' } | Select-Object -First 1) -replace '^DB_USER=', ''
-$dbName = (Get-Content .env | Where-Object { $_ -match '^DB_NAME=' } | Select-Object -First 1) -replace '^DB_NAME=', ''
-
-docker compose exec db psql -U "$dbUser" -d "$dbName" -c "CREATE TABLE conversations (id SERIAL PRIMARY KEY, question TEXT NOT NULL, answer TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());"
+python -m alembic upgrade head
 ```
-Run this only once when setting up a fresh database.
+Migrations are versioned in `migrations/`; do not drop tables or the PostgreSQL volume to apply them.
 
 ### 4. Access the API
 
@@ -148,9 +154,11 @@ python -m pip install -r requirements.txt
 ### 4. Configure PostgreSQL
 Install and start PostgreSQL separately.
 
-Create the application role and database, then create the `conversations` table according to the SQLAlchemy model in `app/models.py`.
+Configure an existing application database and role. Set `.env` to the local PostgreSQL credentials, including `DB_HOST=localhost`, then apply the application schema:
 
-Configure `.env` with the appropriate local PostgreSQL credentials. Use `DB_HOST=localhost`.
+```
+python -m alembic upgrade head
+```
 
 ### 5. Run the application
 
@@ -165,6 +173,10 @@ Method | Endpoint | Description
 
 `GET` | `/` | Check whether the API is running.
 
+`POST` | `/auth/register` | Register a user account.
+
+`POST` | `/auth/login` | Exchange email and password for a JWT access token.
+
 `POST` | `/ask` | Generate an AI response and save the conversation.
 
 `GET` | `/conversations?skip=0&limit=10` | List conversations with pagination.
@@ -172,6 +184,57 @@ Method | Endpoint | Description
 `GET` | `/conversations/{conversation_id}` | Retrieve a conversation by ID.
 
 `DELETE` | `/conversations/{conversation_id}` | Delete a conversation by ID.
+
+The `/ask` and all `/conversations` endpoints require a valid bearer token. They only return or modify conversations owned by the authenticated user; access to another user's conversation returns `404`.
+
+### Authentication architecture
+
+Passwords are hashed with Argon2 and are never included in API responses. Login returns an HS256 JWT containing the user's numeric ID as a string in `sub` and an expiration in `exp`. Protected requests validate the signature and expiry, then load the active user from PostgreSQL before handling the request.
+
+### Register and log in
+
+Register with an email and a password between 8 and 128 characters:
+
+```
+POST /auth/register
+Content-Type: application/json
+
+{
+  "email": "alice@example.com",
+  "password": "a-strong-password"
+}
+```
+
+Successful registration returns `201` with the public user fields only:
+
+```json
+{
+  "id": 1,
+  "email": "alice@example.com",
+  "is_active": true
+}
+```
+
+Log in with the same credentials:
+
+```json
+{
+  "email": "alice@example.com",
+  "password": "a-strong-password"
+}
+```
+
+The response contains a signed JWT. Its `sub` claim is the user's ID as a string, and its `exp` claim enforces the configured expiration:
+
+```json
+{
+  "access_token": "<JWT access token>",
+  "token_type": "bearer"
+}
+```
+
+Send the token as `Authorization: Bearer <access_token>` when calling `/ask` or `/conversations`. In Swagger UI at `/docs`, call `/auth/register` and `/auth/login`, select **Authorize**, and enter the returned access token to try the protected endpoints.
+
 The `/ask` endpoint accepts a JSON body:
 
 ```
@@ -218,6 +281,8 @@ python -m unittest discover -s tests -v
 ## Security
 
 - Keep Gemini API keys and database credentials in environment variables.
+- Store JWT signing secrets only in `.env`; use a strong, unique secret and rotate it deliberately.
+- Passwords are stored as Argon2 hashes, and protected endpoints enforce user-specific conversation ownership.
 - Never commit `.env` or other secrets.
 - `.dockerignore` prevents local secrets and development files from entering the Docker build context.
 - The application runs as a non-root user inside its container.

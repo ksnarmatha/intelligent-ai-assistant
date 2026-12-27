@@ -14,8 +14,23 @@ from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.database import get_db
-from app.models import Conversation
-from app.schemas import ErrorResponse, QuestionRequest, ValidationIssue
+from app.models import Conversation, User
+from app.schemas import (
+    ConversationResponse,
+    ErrorResponse,
+    QuestionRequest,
+    TokenResponse,
+    UserCreate,
+    UserLogin,
+    UserResponse,
+    ValidationIssue,
+)
+from app.security import (
+    create_access_token,
+    get_current_active_user,
+    hash_password,
+    verify_password,
+)
 
 # Logging configuration
 logging.basicConfig(
@@ -197,9 +212,59 @@ def home():
     return {"message": "Intelligent AI Assistant is running successfully!"}
 
 
+# User registration
+@app.post("/auth/register", status_code=201, response_model=UserResponse)
+def register_user(request: UserCreate, db: Session = Depends(get_db)):  # noqa: B008
+    try:
+        existing_user = db.query(User).filter(User.email == request.email).first()
+        if existing_user is not None:
+            raise HTTPException(status_code=409, detail="Email is already registered.")
+
+        user = User(
+            email=str(request.email),
+            hashed_password=hash_password(request.password),
+            is_active=True,
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        return user
+
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=409, detail="Email is already registered."
+        ) from error
+
+    except SQLAlchemyError as error:
+        raise_database_http_exception(db, error)
+
+
+# User login
+@app.post("/auth/login", response_model=TokenResponse)
+def login_user(request: UserLogin, db: Session = Depends(get_db)):  # noqa: B008
+    user = db.query(User).filter(User.email == request.email).first()
+    if (
+        user is None
+        or not verify_password(request.password, user.hashed_password)
+        or not user.is_active
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid email or password.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return TokenResponse(access_token=create_access_token({"sub": str(user.id)}))
+
+
 # Ask AI endpoint
 @app.post("/ask")
-def ask_ai(request: QuestionRequest, db: Session = Depends(get_db)):  # noqa: B008
+def ask_ai(
+    request: QuestionRequest,
+    current_user: User = Depends(get_current_active_user),  # noqa: B008
+    db: Session = Depends(get_db),  # noqa: B008
+):
 
     try:
         response = client.models.generate_content(
@@ -254,7 +319,11 @@ def ask_ai(request: QuestionRequest, db: Session = Depends(get_db)):  # noqa: B0
 
     # Save conversation in PostgreSQL
     try:
-        conversation = Conversation(question=request.question, answer=answer)
+        conversation = Conversation(
+            question=request.question,
+            answer=answer,
+            user_id=current_user.id,
+        )
 
         db.add(conversation)
         db.commit()
@@ -276,12 +345,14 @@ def ask_ai(request: QuestionRequest, db: Session = Depends(get_db)):  # noqa: B0
 def get_conversations(
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=10, ge=1, le=100),
+    current_user: User = Depends(get_current_active_user),  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
-):
+) -> list[ConversationResponse]:
 
     try:
         conversations = (
             db.query(Conversation)
+            .filter(Conversation.user_id == current_user.id)
             .order_by(Conversation.created_at.desc())
             .offset(skip)
             .limit(limit)
@@ -295,15 +366,24 @@ def get_conversations(
 
 
 # Get conversation by ID
-@app.get("/conversations/{conversation_id}")
+@app.get(
+    "/conversations/{conversation_id}",
+    response_model=ConversationResponse,
+)
 def get_conversation(
     conversation_id: int,
+    current_user: User = Depends(get_current_active_user),  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
 ):
 
     try:
         conversation = (
-            db.query(Conversation).filter(Conversation.id == conversation_id).first()
+            db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == current_user.id,
+            )
+            .first()
         )
 
     except SQLAlchemyError as e:
@@ -319,12 +399,18 @@ def get_conversation(
 @app.delete("/conversations/{conversation_id}")
 def delete_conversation(
     conversation_id: int,
+    current_user: User = Depends(get_current_active_user),  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
 ):
 
     try:
         conversation = (
-            db.query(Conversation).filter(Conversation.id == conversation_id).first()
+            db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == current_user.id,
+            )
+            .first()
         )
 
         if conversation is None:
