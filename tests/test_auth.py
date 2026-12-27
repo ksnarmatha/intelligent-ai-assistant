@@ -45,10 +45,23 @@ class AuthenticationTests(unittest.TestCase):
             yield self.db
 
         main.app.dependency_overrides[get_db] = override_get_db
+        self.db.flush.side_effect = lambda: setattr(
+            self.db.add.call_args.args[0], "id", 31
+        )
+        self.db.refresh.side_effect = lambda conversation: setattr(
+            conversation, "created_at", datetime.now(UTC)
+        )
+        self.token_count_patcher = patch.object(
+            main.client.models,
+            "count_tokens",
+            return_value=SimpleNamespace(total_tokens=100),
+        )
+        self.token_count_patcher.start()
         self.client = TestClient(main.app, raise_server_exceptions=False)
 
     def tearDown(self):
         main.app.dependency_overrides.clear()
+        self.token_count_patcher.stop()
 
     def make_user(self, user_id=7, email="alice@example.com", active=True):
         return User(
@@ -304,7 +317,14 @@ class AuthenticationTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.db.add.call_args.args[0].user_id, user.id)
+        self.assertEqual(
+            self.db.add.call_args.args[0].conversation_id,
+            self.db.add.call_args.args[0].id,
+        )
         self.assertNotIn("user_id", response.json())
+        self.assertEqual(
+            response.json()["conversation_id"], self.db.add.call_args.args[0].id
+        )
 
     def test_conversation_list_is_filtered_for_authenticated_user(self):
         user = self.make_user(user_id=14)

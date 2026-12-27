@@ -13,9 +13,19 @@ from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.context import (
+    MAX_HISTORY_TURNS,
+    MODEL_NAME,
+    SYSTEM_INSTRUCTION,
+    ContextWindowExceeded,
+    ConversationTurn,
+    PromptTokenCountError,
+    build_conversation_prompt,
+)
 from app.database import get_db
 from app.models import Conversation, User
 from app.schemas import (
+    AskResponse,
     ConversationResponse,
     ErrorResponse,
     QuestionRequest,
@@ -73,6 +83,7 @@ def http_error_code(status_code: int) -> str:
         400: "bad_request",
         401: "unauthorized",
         403: "forbidden",
+        413: "payload_too_large",
         404: "not_found",
         409: "conflict",
         422: "validation_error",
@@ -259,21 +270,104 @@ def login_user(request: UserLogin, db: Session = Depends(get_db)):  # noqa: B008
 
 
 # Ask AI endpoint
-@app.post("/ask")
+@app.post("/ask", response_model=AskResponse)
 def ask_ai(
     request: QuestionRequest,
     current_user: User = Depends(get_current_active_user),  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
 ):
+    conversation_root = None
+    history: list[ConversationTurn] = []
+
+    if request.conversation_id is not None:
+        try:
+            conversation_root = (
+                db.query(Conversation)
+                .filter(
+                    Conversation.id == request.conversation_id,
+                    Conversation.conversation_id == request.conversation_id,
+                    Conversation.user_id == current_user.id,
+                )
+                .first()
+            )
+            if conversation_root is None:
+                raise HTTPException(status_code=404, detail="Conversation not found")
+
+            previous_turns = (
+                db.query(Conversation)
+                .filter(
+                    Conversation.conversation_id == request.conversation_id,
+                    Conversation.user_id == current_user.id,
+                )
+                .order_by(Conversation.id.desc())
+                .limit(MAX_HISTORY_TURNS)
+                .all()
+            )
+            history = [
+                ConversationTurn(question=turn.question, answer=turn.answer)
+                for turn in reversed(previous_turns)
+            ]
+        except HTTPException:
+            raise
+        except SQLAlchemyError as error:
+            raise_database_http_exception(db, error)
 
     try:
+        try:
+            prompt = build_conversation_prompt(
+                history,
+                request.question,
+                client.models.count_tokens,
+            )
+        except GeminiAPIError as e:
+            logger.warning("Gemini token counting returned status %s", e.code)
+            if e.code in (408, 504):
+                raise HTTPException(
+                    status_code=504, detail="Gemini request timed out."
+                ) from e
+            if e.code == 429:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Gemini API rate limit exceeded. Please try again later.",
+                ) from e
+            raise HTTPException(
+                status_code=502, detail="Unable to prepare the AI request."
+            ) from e
+        except TimeoutException as e:
+            raise HTTPException(
+                status_code=504, detail="Gemini request timed out."
+            ) from e
+        except TransportError as e:
+            raise HTTPException(
+                status_code=503,
+                detail="Gemini service is temporarily unavailable.",
+            ) from e
+        except ContextWindowExceeded as e:
+            raise HTTPException(status_code=413, detail=str(e)) from e
+        except PromptTokenCountError as e:
+            logger.error("Gemini returned an invalid prompt token count")
+            raise HTTPException(
+                status_code=502, detail="Unable to prepare the AI request."
+            ) from e
+        except Exception as e:
+            logger.error("Prompt preparation failed (%s)", type(e).__name__)
+            raise HTTPException(
+                status_code=502, detail="Unable to prepare the AI request."
+            ) from e
+
+        if history and prompt.included_history_turns < len(history):
+            dropped = len(history) - prompt.included_history_turns
+            logger.info("Excluded %s older turns from AI prompt", dropped)
+
         response = client.models.generate_content(
-            model="gemini-3.5-flash-lite", contents=request.question
+            model=MODEL_NAME,
+            contents=prompt.contents,
+            config={"system_instruction": SYSTEM_INSTRUCTION},
         )
 
-        answer = response.text
+        answer = getattr(response, "text", None)
 
-        if not answer:
+        if not isinstance(answer, str) or not answer.strip():
             raise HTTPException(
                 status_code=502, detail="Gemini returned an empty response."
             )
@@ -321,16 +415,23 @@ def ask_ai(
     try:
         conversation = Conversation(
             question=request.question,
-            answer=answer,
+            answer=answer.strip(),
             user_id=current_user.id,
+            conversation_id=(
+                conversation_root.id if conversation_root is not None else None
+            ),
         )
 
         db.add(conversation)
+        db.flush()
+        if conversation_root is None:
+            conversation.conversation_id = conversation.id
         db.commit()
         db.refresh(conversation)
 
         return {
             "id": conversation.id,
+            "conversation_id": conversation.conversation_id,
             "question": conversation.question,
             "answer": conversation.answer,
             "created_at": conversation.created_at,
@@ -352,7 +453,10 @@ def get_conversations(
     try:
         conversations = (
             db.query(Conversation)
-            .filter(Conversation.user_id == current_user.id)
+            .filter(
+                Conversation.user_id == current_user.id,
+                Conversation.id == Conversation.conversation_id,
+            )
             .order_by(Conversation.created_at.desc())
             .offset(skip)
             .limit(limit)
@@ -381,6 +485,7 @@ def get_conversation(
             db.query(Conversation)
             .filter(
                 Conversation.id == conversation_id,
+                Conversation.conversation_id == conversation_id,
                 Conversation.user_id == current_user.id,
             )
             .first()
@@ -393,6 +498,44 @@ def get_conversation(
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     return conversation
+
+
+# Get all turns in a conversation
+@app.get(
+    "/conversations/{conversation_id}/messages",
+    response_model=list[ConversationResponse],
+)
+def get_conversation_messages(
+    conversation_id: int,
+    current_user: User = Depends(get_current_active_user),  # noqa: B008
+    db: Session = Depends(get_db),  # noqa: B008
+) -> list[Conversation]:
+    try:
+        conversation_root = (
+            db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.conversation_id == conversation_id,
+                Conversation.user_id == current_user.id,
+            )
+            .first()
+        )
+        if conversation_root is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+
+        return (
+            db.query(Conversation)
+            .filter(
+                Conversation.conversation_id == conversation_id,
+                Conversation.user_id == current_user.id,
+            )
+            .order_by(Conversation.id.asc())
+            .all()
+        )
+    except HTTPException:
+        raise
+    except SQLAlchemyError as error:
+        raise_database_http_exception(db, error)
 
 
 # Delete conversation by ID
@@ -416,6 +559,11 @@ def delete_conversation(
         if conversation is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
 
+        db.query(Conversation).filter(
+            Conversation.conversation_id == conversation_id,
+            Conversation.user_id == current_user.id,
+            Conversation.id != conversation_id,
+        ).delete(synchronize_session=False)
         db.delete(conversation)
         db.commit()
 

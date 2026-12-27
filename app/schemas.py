@@ -15,6 +15,7 @@ class QuestionRequest(BaseModel):
     question: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)
     ]
+    conversation_id: Annotated[int, Field(gt=0)] | None = None
 
 
 class UserCreate(BaseModel):
@@ -58,6 +59,15 @@ class ConversationResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    conversation_id: int | None = None
+    question: str
+    answer: str
+    created_at: datetime
+
+
+class AskResponse(BaseModel):
+    id: int
+    conversation_id: int
     question: str
     answer: str
     created_at: datetime

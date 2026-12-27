@@ -38,10 +38,17 @@ class AuthenticationDatabaseIntegrationTests(unittest.TestCase):
                 yield session
 
         main.app.dependency_overrides[get_db] = override_get_db
+        self.token_count_patcher = patch.object(
+            main.client.models,
+            "count_tokens",
+            return_value=SimpleNamespace(total_tokens=100),
+        )
+        self.token_count_patcher.start()
         self.client = TestClient(main.app, raise_server_exceptions=False)
 
     def tearDown(self):
         main.app.dependency_overrides.clear()
+        self.token_count_patcher.stop()
         self.engine.dispose()
 
     def register_and_login(self, email):
@@ -82,6 +89,9 @@ class AuthenticationDatabaseIntegrationTests(unittest.TestCase):
                 answer="Bob's answer",
                 user_id=bob_id,
             )
+            session.add(bob_conversation)
+            session.flush()
+            bob_conversation.conversation_id = bob_conversation.id
             legacy_conversation = Conversation(
                 question="Legacy question",
                 answer="Legacy answer",
@@ -101,10 +111,27 @@ class AuthenticationDatabaseIntegrationTests(unittest.TestCase):
             [item["id"] for item in bob_list.json()],
             [bob_conversation_id],
         )
+        alice_history = self.client.get(
+            f"/conversations/{alice_conversation_id}/messages",
+            headers=alice_headers,
+        )
+        self.assertEqual(
+            [item["question"] for item in alice_history.json()],
+            ["Alice's question"],
+        )
         self.assertNotEqual(alice_id, bob_id)
 
         for conversation_id in (bob_conversation_id, legacy_conversation_id):
             with self.subTest(conversation_id=conversation_id):
+                with patch.object(main.client.models, "generate_content") as generate:
+                    ask_response = self.client.post(
+                        "/ask",
+                        json={
+                            "question": "Can I continue this?",
+                            "conversation_id": conversation_id,
+                        },
+                        headers=alice_headers,
+                    )
                 read_response = self.client.get(
                     f"/conversations/{conversation_id}",
                     headers=alice_headers,
@@ -113,8 +140,10 @@ class AuthenticationDatabaseIntegrationTests(unittest.TestCase):
                     f"/conversations/{conversation_id}",
                     headers=alice_headers,
                 )
+                self.assertEqual(ask_response.status_code, 404)
                 self.assertEqual(read_response.status_code, 404)
                 self.assertEqual(delete_response.status_code, 404)
+                generate.assert_not_called()
 
         bob_read = self.client.get(
             f"/conversations/{bob_conversation_id}",
@@ -122,6 +151,109 @@ class AuthenticationDatabaseIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(bob_read.status_code, 200)
         self.assertEqual(bob_read.json()["question"], "Bob's question")
+
+    def test_follow_up_context_persists_across_client_restart_and_is_thread_scoped(
+        self,
+    ):
+        _, headers = self.register_and_login("memory@example.com")
+        generated_responses = [
+            SimpleNamespace(text="Machine learning answer"),
+            SimpleNamespace(text="Types answer"),
+            SimpleNamespace(text="Cooking answer"),
+            SimpleNamespace(text="Follow-up answer"),
+        ]
+
+        with patch.object(
+            main.client.models,
+            "generate_content",
+            side_effect=generated_responses,
+        ) as generate:
+            first_turn = self.client.post(
+                "/ask",
+                json={"question": "What is machine learning?"},
+                headers=headers,
+            )
+            conversation_id = first_turn.json()["conversation_id"]
+            self.client.close()
+
+            restarted_client = TestClient(main.app, raise_server_exceptions=False)
+            follow_up = restarted_client.post(
+                "/ask",
+                json={
+                    "question": "Explain its types.",
+                    "conversation_id": conversation_id,
+                },
+                headers=headers,
+            )
+            second_conversation = restarted_client.post(
+                "/ask",
+                json={"question": "How do I make soup?"},
+                headers=headers,
+            )
+            final_follow_up = restarted_client.post(
+                "/ask",
+                json={
+                    "question": "Give an example.",
+                    "conversation_id": conversation_id,
+                },
+                headers=headers,
+            )
+
+            self.assertEqual(first_turn.status_code, 200)
+            self.assertEqual(follow_up.status_code, 200)
+            self.assertEqual(second_conversation.status_code, 200)
+            self.assertEqual(final_follow_up.status_code, 200)
+            self.assertEqual(
+                follow_up.json()["conversation_id"],
+                conversation_id,
+            )
+
+            first_follow_up_messages = [
+                (message.role, message.parts[0].text)
+                for message in generate.call_args_list[1].kwargs["contents"]
+            ]
+            self.assertEqual(
+                first_follow_up_messages,
+                [
+                    ("user", "What is machine learning?"),
+                    ("model", "Machine learning answer"),
+                    ("user", "Explain its types."),
+                ],
+            )
+
+            final_prompt_messages = [
+                message.parts[0].text
+                for message in generate.call_args_list[3].kwargs["contents"]
+            ]
+            self.assertEqual(
+                final_prompt_messages,
+                [
+                    "What is machine learning?",
+                    "Machine learning answer",
+                    "Explain its types.",
+                    "Types answer",
+                    "Give an example.",
+                ],
+            )
+            self.assertNotIn(
+                "How do I make soup?",
+                final_prompt_messages,
+            )
+
+            history = restarted_client.get(
+                f"/conversations/{conversation_id}/messages",
+                headers=headers,
+            )
+            self.assertEqual(
+                [message["question"] for message in history.json()],
+                [
+                    "What is machine learning?",
+                    "Explain its types.",
+                    "Give an example.",
+                ],
+            )
+
+        restarted_client.close()
 
 
 if __name__ == "__main__":

@@ -36,10 +36,20 @@ class APIErrorHandlingTests(unittest.TestCase):
             hashed_password="not-used",
             is_active=True,
         )
+        self.db.flush.side_effect = lambda: setattr(
+            self.db.add.call_args.args[0], "id", 1
+        )
+        self.token_count_patcher = patch.object(
+            main.client.models,
+            "count_tokens",
+            return_value=SimpleNamespace(total_tokens=100),
+        )
+        self.token_count_patcher.start()
         self.client = TestClient(main.app, raise_server_exceptions=False)
 
     def tearDown(self):
         main.app.dependency_overrides.clear()
+        self.token_count_patcher.stop()
 
     def test_blank_question_returns_422_without_calling_gemini(self):
         with patch.object(main.client.models, "generate_content") as generate:
@@ -122,6 +132,30 @@ class APIErrorHandlingTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 502)
 
+    def test_unexpected_gemini_response_format_returns_502(self):
+        with patch.object(
+            main.client.models,
+            "generate_content",
+            return_value=SimpleNamespace(),
+        ):
+            response = self.client.post("/ask", json={"question": "hello"})
+
+        self.assertEqual(response.status_code, 502)
+
+    def test_gemini_token_count_rate_limit_returns_429_without_generation(self):
+        with (
+            patch.object(
+                main.client.models,
+                "count_tokens",
+                side_effect=APIError(429, {"message": "rate limited"}),
+            ),
+            patch.object(main.client.models, "generate_content") as generate,
+        ):
+            response = self.client.post("/ask", json={"question": "hello"})
+
+        self.assertEqual(response.status_code, 429)
+        generate.assert_not_called()
+
     def test_database_unavailable_rolls_back_and_returns_503(self):
         private_detail = "database-password-sentinel"
         self.db.commit.side_effect = OperationalError(
@@ -170,8 +204,10 @@ class APIErrorHandlingTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
-            set(response.json()), {"id", "question", "answer", "created_at"}
+            set(response.json()),
+            {"id", "conversation_id", "question", "answer", "created_at"},
         )
+        self.assertEqual(response.json()["conversation_id"], response.json()["id"])
 
     def test_not_found_uses_standard_error_response(self):
         self.db.query.return_value.filter.return_value.first.return_value = None

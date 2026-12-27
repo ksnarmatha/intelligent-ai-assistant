@@ -6,6 +6,9 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 migration = importlib.import_module("migrations.versions.0001_auth_user_ownership")
+context_migration = importlib.import_module(
+    "migrations.versions.0002_conversation_context"
+)
 
 
 class OwnershipMigrationTests(unittest.TestCase):
@@ -37,18 +40,26 @@ class OwnershipMigrationTests(unittest.TestCase):
         with Operations.context(context):
             migration.upgrade()
 
-    def test_upgrade_preserves_legacy_conversations_and_is_idempotent(self):
+    def run_context_upgrade(self):
+        context = MigrationContext.configure(self.connection)
+        with Operations.context(context):
+            context_migration.upgrade()
+
+    def run_context_downgrade(self):
+        context = MigrationContext.configure(self.connection)
+        with Operations.context(context):
+            context_migration.downgrade()
+
+    def test_auth_upgrade_preserves_legacy_conversations_and_is_idempotent(self):
         self.run_upgrade()
         self.run_upgrade()
 
         conversation = self.connection.execute(
-            sa.text(
-                "SELECT id, question, answer, user_id FROM conversations WHERE id=1"
-            )
+            sa.text("SELECT * FROM conversations WHERE id=1")
         ).one()
         self.assertEqual(
-            tuple(conversation),
-            (1, "legacy question", "legacy answer", None),
+            tuple(conversation)[:4],
+            (1, "legacy question", "legacy answer", "2026-01-01 00:00:00"),
         )
         self.assertIn(
             "users",
@@ -61,6 +72,35 @@ class OwnershipMigrationTests(unittest.TestCase):
                 and key["referred_table"] == "users"
                 for key in foreign_keys
             )
+        )
+
+    def test_context_migration_backfills_and_downgrade_preserves_messages(self):
+        self.run_upgrade()
+        self.run_context_upgrade()
+        self.run_context_upgrade()
+
+        conversation = self.connection.execute(
+            sa.text(
+                "SELECT id, question, answer, user_id, conversation_id "
+                "FROM conversations WHERE id=1"
+            )
+        ).one()
+        self.assertEqual(
+            tuple(conversation),
+            (1, "legacy question", "legacy answer", None, 1),
+        )
+        self.run_context_downgrade()
+
+        remaining = self.connection.execute(
+            sa.text("SELECT id, question, answer FROM conversations WHERE id=1")
+        ).one()
+        self.assertEqual(tuple(remaining), (1, "legacy question", "legacy answer"))
+        self.assertNotIn(
+            "conversation_id",
+            {
+                column["name"]
+                for column in sa.inspect(self.connection).get_columns("conversations")
+            },
         )
 
 

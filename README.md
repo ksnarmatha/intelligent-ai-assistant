@@ -6,6 +6,7 @@ A Gemini-powered AI Assistant API built with Python, FastAPI, PostgreSQL, and Do
 - Generate AI responses using the Google Gemini API.
 - Register users and authenticate protected API requests with JWT access tokens.
 - Store conversations in PostgreSQL.
+- Maintain persistent, conversation-scoped history for context-aware Gemini follow-ups.
 - List conversations with pagination.
 - Retrieve a conversation by ID.
 - Delete a conversation by ID.
@@ -31,6 +32,7 @@ A Gemini-powered AI Assistant API built with Python, FastAPI, PostgreSQL, and Do
 ```
 intelligent-ai-assistant/
 |-- app/
+|   |-- context.py
 |   |-- database.py
 |   |-- main.py
 |   |-- models.py
@@ -39,12 +41,15 @@ intelligent-ai-assistant/
 |-- tests/
 |   |-- test_auth.py
 |   |-- test_auth_integration.py
+|   |-- test_context.py
 |   |-- test_api.py
 |   |-- test_migrations.py
 |   `-- test_schemas.py
 |-- migrations/
 |   `-- versions/
-|       `-- 0001_auth_user_ownership.py
+|       |-- 0001_auth_user_ownership.py
+|       |-- 0002_conversation_context.py
+|       `-- 0003_normalize_users_email_constraint.py
 |-- .dockerignore
 |-- .gitignore
 |-- alembic.ini
@@ -78,9 +83,13 @@ DB_NAME=intelligent_ai_assistant
 JWT_SECRET_KEY=replace_with_a_generated_secret
 JWT_ALGORITHM=HS256
 ACCESS_TOKEN_EXPIRE_MINUTES=30
+AI_CONTEXT_MAX_TURNS=8
+AI_CONTEXT_MAX_TOKENS=6000
+AI_CONTEXT_MAX_CHARS=18000
 ```
 Never commit `.env` or share its secret values. It is excluded by `.gitignore` and `.dockerignore`.
 Generate a strong JWT key locally (for example, `python -c "import secrets; print(secrets.token_urlsafe(48))"`) and use the result for `JWT_SECRET_KEY`. Do not use the example placeholder as a real key.
+The `AI_CONTEXT_*` settings bound the number of earlier turns, the Gemini-counted prompt tokens, and a pre-count character ceiling. Defaults are shown above.
 
 # Run with Docker (Recommended)
 Docker Compose runs the FastAPI application and PostgreSQL database as separate containers.
@@ -101,7 +110,7 @@ docker compose ps
 Both services should eventually report `healthy`.
 
 ### 3. Apply database migrations
-After PostgreSQL is healthy, the API container applies Alembic migrations before starting Uvicorn. The migration creates the users table and adds a nullable `user_id` foreign key to existing conversations without deleting conversation rows. Legacy conversations with no owner remain inaccessible to authenticated users.
+After PostgreSQL is healthy, the API container applies Alembic migrations before starting Uvicorn. The migrations create the users table, add a nullable `user_id` foreign key, and add a self-referencing `conversation_id` to group turns. Existing conversation rows are preserved and assigned independent roots; unowned legacy conversations remain inaccessible to authenticated users.
 
 To apply migrations manually from the project root (for example, during local development), run:
 
@@ -183,6 +192,8 @@ Method | Endpoint | Description
 
 `GET` | `/conversations/{conversation_id}` | Retrieve a conversation by ID.
 
+`GET` | `/conversations/{conversation_id}/messages` | Retrieve the ordered turns in an owned conversation.
+
 `DELETE` | `/conversations/{conversation_id}` | Delete a conversation by ID.
 
 The `/ask` and all `/conversations` endpoints require a valid bearer token. They only return or modify conversations owned by the authenticated user; access to another user's conversation returns `404`.
@@ -242,7 +253,32 @@ The `/ask` endpoint accepts a JSON body:
   "question": "What is machine learning?"
 }
 ```
-Questions are trimmed, must not be empty, and may contain at most 4,000 characters.
+Questions are trimmed, must not be empty, and may contain at most 4,000 characters. To continue a conversation, include its `conversation_id` from the first `/ask` response:
+
+```
+{
+  "question": "What are its types?",
+  "conversation_id": 42
+}
+```
+
+The `/ask` response includes both the turn `id` and stable `conversation_id`. Omit `conversation_id` to start a separate conversation. The API checks that the conversation root belongs to the authenticated user before loading its history.
+
+### Milestone 6: context and persistent memory
+
+Each `/ask` request is stored as one question/answer turn in PostgreSQL. The root turn's ID is the stable conversation ID; subsequent turns link to that root through the self-referencing `conversation_id` column. This keeps memory persistent across API restarts without in-process memory or another table.
+
+For a follow-up, the API loads only that user's recent turns from the selected conversation. The prompt builder sends those as separate user/model messages and the latest question as a new user message. System instructions are passed separately from conversation content. These instructions establish the assistant's expected behavior, although they do not guarantee complete protection against prompt injection. The instructions tell Gemini to use relevant context, avoid inventing facts, and ask for clarification when references remain ambiguous.
+
+History is first bounded by the configured turn count and character ceiling, then the Gemini SDK's `count_tokens` API measures the prompt (including system instructions). The builder drops the oldest complete turns until the prompt fits `AI_CONTEXT_MAX_TOKENS`; the latest question is never silently truncated. A request that cannot fit returns `413`. Character count is only a preflight bound, not an asserted token estimate.
+
+Example:
+
+1. `POST /ask` with `{"question":"What is Machine Learning?"}`; save the returned `conversation_id`.
+2. `POST /ask` with `{"question":"Explain its types.","conversation_id":42}`.
+3. Continue passing the same ID for follow-ups. A request without an ID starts isolated history.
+
+Use `GET /conversations/42/messages` to retrieve the stored, ordered turns. Requests to use a conversation owned by another user, or an unknown ID, return `404`.
 
 ## Error Handling
 
@@ -272,7 +308,7 @@ Error responses use a structured format:
 ```
 
 ## Run Tests
-The tests mock external Gemini and database operations. They do not require live service credentials.
+The tests mock external Gemini calls and use isolated SQLite/mocked databases. They do not require live service credentials or alter the application database.
 
 ```
 python -m unittest discover -s tests -v
