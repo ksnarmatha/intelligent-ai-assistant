@@ -1,5 +1,7 @@
 import logging
 import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from http import HTTPStatus
 from typing import NoReturn
 
@@ -7,8 +9,10 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from google import genai
+from google.genai import types
 from google.genai.errors import APIError as GeminiAPIError
 from httpx import TimeoutException, TransportError
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -24,6 +28,13 @@ from app.context import (
 )
 from app.database import get_db
 from app.models import Conversation, User
+from app.rate_limit import (
+    RateLimitService,
+    get_rate_limit_service,
+    get_rate_limited_conversation_user,
+    get_rate_limited_current_user,
+    initialize_rate_limit_service,
+)
 from app.schemas import (
     AskResponse,
     ConversationResponse,
@@ -37,7 +48,6 @@ from app.schemas import (
 )
 from app.security import (
     create_access_token,
-    get_current_active_user,
     hash_password,
     verify_password,
 )
@@ -49,11 +59,19 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    if os.getenv("VERCEL") == "1":
+        initialize_rate_limit_service()
+    yield
+
+
 # Initialize FastAPI application
 app = FastAPI(
     title="Intelligent AI Assistant",
     description="A Gemini-powered AI assistant API",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 
@@ -192,7 +210,10 @@ api_key = os.getenv("GEMINI_API_KEY")
 if not api_key:
     raise ValueError("GEMINI_API_KEY environment variable is required")
 
-client = genai.Client(api_key=api_key)
+client = genai.Client(
+    api_key=api_key,
+    http_options=types.HttpOptions(timeout=30_000),
+)
 
 
 # Database error handling
@@ -223,9 +244,21 @@ def home():
     return {"message": "Intelligent AI Assistant is running successfully!"}
 
 
+@app.get("/health")
+def health_check(db: Session = Depends(get_db)):  # noqa: B008
+    db.execute(text("SELECT 1"))
+    return {"status": "ok"}
+
+
 # User registration
 @app.post("/auth/register", status_code=201, response_model=UserResponse)
-def register_user(request: UserCreate, db: Session = Depends(get_db)):  # noqa: B008
+def register_user(
+    request: UserCreate,
+    http_request: Request,
+    db: Session = Depends(get_db),  # noqa: B008
+    rate_limits: RateLimitService = Depends(get_rate_limit_service),  # noqa: B008
+):
+    rate_limits.check_registration(http_request)
     try:
         existing_user = db.query(User).filter(User.email == request.email).first()
         if existing_user is not None:
@@ -253,13 +286,23 @@ def register_user(request: UserCreate, db: Session = Depends(get_db)):  # noqa: 
 
 # User login
 @app.post("/auth/login", response_model=TokenResponse)
-def login_user(request: UserLogin, db: Session = Depends(get_db)):  # noqa: B008
+def login_user(
+    request: UserLogin,
+    http_request: Request,
+    db: Session = Depends(get_db),  # noqa: B008
+    rate_limits: RateLimitService = Depends(get_rate_limit_service),  # noqa: B008
+):
+    rate_limits.check_login(http_request, str(request.email))
     user = db.query(User).filter(User.email == request.email).first()
     if (
         user is None
         or not verify_password(request.password, user.hashed_password)
         or not user.is_active
     ):
+        rate_limits.record_login_failure(
+            http_request,
+            str(request.email),
+        )
         raise HTTPException(
             status_code=401,
             detail="Invalid email or password.",
@@ -273,7 +316,7 @@ def login_user(request: UserLogin, db: Session = Depends(get_db)):  # noqa: B008
 @app.post("/ask", response_model=AskResponse)
 def ask_ai(
     request: QuestionRequest,
-    current_user: User = Depends(get_current_active_user),  # noqa: B008
+    current_user: User = Depends(get_rate_limited_current_user),  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
 ):
     conversation_root = None
@@ -405,7 +448,7 @@ def ask_ai(
         ) from e
 
     except Exception as e:
-        logger.exception("Unexpected Gemini failure")
+        logger.error("Unexpected Gemini failure (%s)", type(e).__name__)
 
         raise HTTPException(
             status_code=500, detail="Unable to generate AI response."
@@ -446,7 +489,7 @@ def ask_ai(
 def get_conversations(
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=10, ge=1, le=100),
-    current_user: User = Depends(get_current_active_user),  # noqa: B008
+    current_user: User = Depends(get_rate_limited_conversation_user),  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
 ) -> list[ConversationResponse]:
 
@@ -476,7 +519,7 @@ def get_conversations(
 )
 def get_conversation(
     conversation_id: int,
-    current_user: User = Depends(get_current_active_user),  # noqa: B008
+    current_user: User = Depends(get_rate_limited_conversation_user),  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
 ):
 
@@ -507,7 +550,7 @@ def get_conversation(
 )
 def get_conversation_messages(
     conversation_id: int,
-    current_user: User = Depends(get_current_active_user),  # noqa: B008
+    current_user: User = Depends(get_rate_limited_conversation_user),  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
 ) -> list[Conversation]:
     try:
@@ -542,7 +585,7 @@ def get_conversation_messages(
 @app.delete("/conversations/{conversation_id}")
 def delete_conversation(
     conversation_id: int,
-    current_user: User = Depends(get_current_active_user),  # noqa: B008
+    current_user: User = Depends(get_rate_limited_conversation_user),  # noqa: B008
     db: Session = Depends(get_db),  # noqa: B008
 ):
 
@@ -551,6 +594,7 @@ def delete_conversation(
             db.query(Conversation)
             .filter(
                 Conversation.id == conversation_id,
+                Conversation.conversation_id == conversation_id,
                 Conversation.user_id == current_user.id,
             )
             .first()

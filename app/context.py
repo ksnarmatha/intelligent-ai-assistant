@@ -2,7 +2,10 @@ import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from dotenv import load_dotenv
 from google.genai import types
+
+load_dotenv()
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 SYSTEM_INSTRUCTION = """You are the Intelligent AI Assistant.
@@ -75,7 +78,6 @@ def _count_prompt_tokens(
     response = count_tokens(
         model=MODEL_NAME,
         contents=contents,
-        config=types.CountTokensConfig(system_instruction=SYSTEM_INSTRUCTION),
     )
     total_tokens = getattr(response, "total_tokens", None)
     if type(total_tokens) is not int or total_tokens < 0:

@@ -17,19 +17,18 @@ from app import context
 
 
 class ConversationPromptTests(unittest.TestCase):
-    def test_new_question_uses_system_instruction_and_latest_user_message(self):
+    def test_token_counting_omits_config_and_includes_latest_user_message(self):
         counter = Mock(return_value=SimpleNamespace(total_tokens=17))
 
         prompt = context.build_conversation_prompt([], "What is AI?", counter)
 
+        self.assertEqual(set(counter.call_args.kwargs), {"model", "contents"})
+        self.assertEqual(counter.call_args.kwargs["model"], context.MODEL_NAME)
         self.assertEqual(prompt.included_history_turns, 0)
         self.assertEqual(prompt.total_tokens, 17)
         self.assertEqual(len(prompt.contents), 1)
         self.assertEqual(prompt.contents[0].role, "user")
         self.assertEqual(prompt.contents[0].parts[0].text, "What is AI?")
-        self.assertIn(
-            "Do not invent facts", counter.call_args.kwargs["config"].system_instruction
-        )
 
     def test_follow_up_context_is_structured_as_user_and_model_messages(self):
         prompt = context.build_conversation_prompt(

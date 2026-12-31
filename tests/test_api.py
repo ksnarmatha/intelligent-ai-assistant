@@ -10,6 +10,7 @@ os.environ["DB_PASSWORD"] = "test-password"
 os.environ["DB_HOST"] = "localhost"
 os.environ["DB_PORT"] = "5432"
 os.environ["DB_NAME"] = "test-database"
+os.environ.setdefault("JWT_SECRET_KEY", "test-secret-with-more-than-thirty-two-bytes")
 
 from fastapi.testclient import TestClient
 from google.genai.errors import APIError
@@ -19,6 +20,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from app import main
 from app.database import get_db
 from app.models import Conversation, User
+from app.rate_limit import RateLimitService, get_rate_limit_service
 from app.security import get_current_active_user
 
 
@@ -36,6 +38,17 @@ class APIErrorHandlingTests(unittest.TestCase):
             hashed_password="not-used",
             is_active=True,
         )
+        self.rate_limit_events = []
+        self.rate_limits = unittest.mock.MagicMock()
+        self.rate_limits.check_registration.side_effect = lambda request: None
+        self.rate_limits.check_login.side_effect = lambda request, email: None
+        self.rate_limits.check_ask.side_effect = lambda user_id: (
+            self.rate_limit_events.append("rate_limit")
+        )
+        self.rate_limits.check_conversation.side_effect = lambda user_id: (
+            self.rate_limit_events.append("conversation_rate_limit")
+        )
+        main.app.dependency_overrides[get_rate_limit_service] = lambda: self.rate_limits
         self.db.flush.side_effect = lambda: setattr(
             self.db.add.call_args.args[0], "id", 1
         )
@@ -84,6 +97,108 @@ class APIErrorHandlingTests(unittest.TestCase):
             response = self.client.post("/ask", json={"question": "hello"})
 
         self.assertEqual(response.status_code, 429)
+
+    def test_ask_rate_limit_runs_after_auth_before_gemini_and_database_write(self):
+        events = self.rate_limit_events
+
+        def authenticate():
+            events.append("authentication")
+            return User(
+                id=1,
+                email="test@example.com",
+                hashed_password="not-used",
+                is_active=True,
+            )
+
+        main.app.dependency_overrides[get_current_active_user] = authenticate
+        self.rate_limits.check_ask.side_effect = lambda user_id: events.append(
+            "rate_limit"
+        )
+        self.db.add.side_effect = lambda instance: events.append("database_write")
+        self.db.refresh.side_effect = lambda instance: setattr(
+            instance, "created_at", datetime.now(UTC)
+        )
+
+        def count_tokens(*args, **kwargs):
+            events.append("token_count")
+            return SimpleNamespace(total_tokens=100)
+
+        def generate_content(*args, **kwargs):
+            events.append("generate")
+            return SimpleNamespace(text="answer")
+
+        with (
+            patch.object(main.client.models, "count_tokens", side_effect=count_tokens),
+            patch.object(
+                main.client.models, "generate_content", side_effect=generate_content
+            ),
+        ):
+            response = self.client.post("/ask", json={"question": "hello"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertLess(events.index("authentication"), events.index("rate_limit"))
+        self.assertLess(events.index("rate_limit"), events.index("token_count"))
+        self.assertLess(events.index("token_count"), events.index("generate"))
+        self.assertLess(events.index("generate"), events.index("database_write"))
+
+    def test_ask_rate_limit_denial_prevents_gemini_and_database_work(self):
+        def deny_ask(user_id):
+            from fastapi import HTTPException
+
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests.",
+                headers={"Retry-After": "5"},
+            )
+
+        self.rate_limits.check_ask.side_effect = deny_ask
+
+        with (
+            patch.object(main.client.models, "count_tokens") as count_tokens,
+            patch.object(main.client.models, "generate_content") as generate,
+        ):
+            response = self.client.post("/ask", json={"question": "hello"})
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.headers["retry-after"], "5")
+        count_tokens.assert_not_called()
+        generate.assert_not_called()
+        self.db.add.assert_not_called()
+
+    def test_upstash_failure_returns_503_without_gemini_or_database_work(self):
+        private_detail = "private-upstash-error"
+
+        def fail_limit(identifier):
+            raise RuntimeError(private_detail)
+
+        failing_limiter = SimpleNamespace(limit=fail_limit)
+        rate_limits = RateLimitService(
+            registration_ip_limiter=failing_limiter,
+            login_ip_limiter=failing_limiter,
+            ask_minute_limiter=failing_limiter,
+            ask_daily_limiter=failing_limiter,
+            conversation_limiter=failing_limiter,
+            email_hmac_key="test-rate-limit-hmac-secret-32-bytes",
+            redis_client=None,
+        )
+        main.app.dependency_overrides[get_rate_limit_service] = lambda: rate_limits
+
+        with (
+            self.assertLogs("app.rate_limit", level="ERROR") as captured,
+            patch.object(main.client.models, "count_tokens") as count_tokens,
+            patch.object(main.client.models, "generate_content") as generate,
+        ):
+            response = self.client.post("/ask", json={"question": "hello"})
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.json()["error"]["message"],
+            "Rate limiting is temporarily unavailable.",
+        )
+        self.assertNotIn(private_detail, "\n".join(captured.output))
+        count_tokens.assert_not_called()
+        generate.assert_not_called()
+        self.db.add.assert_not_called()
 
     def test_gemini_server_error_returns_502(self):
         error = APIError(503, {"message": "provider unavailable"})
@@ -209,6 +324,25 @@ class APIErrorHandlingTests(unittest.TestCase):
         )
         self.assertEqual(response.json()["conversation_id"], response.json()["id"])
 
+    def test_health_endpoint_checks_database_and_returns_readiness(self):
+        response = self.client.get("/health")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ok"})
+        self.db.execute.assert_called_once()
+
+    def test_health_endpoint_reports_database_unavailability(self):
+        self.db.execute.side_effect = OperationalError(
+            "SELECT", {}, Exception("private-database-detail")
+        )
+
+        with self.assertLogs("app.main", level="ERROR") as captured:
+            response = self.client.get("/health")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["error"]["code"], "database_unavailable")
+        self.assertNotIn("private-database-detail", "\n".join(captured.output))
+
     def test_not_found_uses_standard_error_response(self):
         self.db.query.return_value.filter.return_value.first.return_value = None
 
@@ -246,6 +380,67 @@ class APIErrorHandlingTests(unittest.TestCase):
             2
         )
 
+    def test_conversation_endpoints_share_quota_and_reject_request_61(self):
+        class SixtyRequestLimiter:
+            def __init__(self):
+                self.calls = []
+
+            def limit(self, identifier):
+                self.calls.append(identifier)
+                return SimpleNamespace(
+                    allowed=len(self.calls) <= 60,
+                    reset=160,
+                )
+
+        conversation_limiter = SixtyRequestLimiter()
+        allow_all = SimpleNamespace(
+            limit=lambda identifier: SimpleNamespace(allowed=True, reset=160)
+        )
+        rate_limits = RateLimitService(
+            registration_ip_limiter=allow_all,
+            login_ip_limiter=allow_all,
+            ask_minute_limiter=allow_all,
+            ask_daily_limiter=allow_all,
+            conversation_limiter=conversation_limiter,
+            email_hmac_key="test-rate-limit-hmac-secret-32-bytes",
+            redis_client=None,
+        )
+        main.app.dependency_overrides[get_rate_limit_service] = lambda: rate_limits
+
+        conversation = Conversation(
+            id=7,
+            conversation_id=7,
+            question="question",
+            answer="answer",
+            created_at=datetime.now(UTC),
+        )
+        query = self.db.query.return_value
+        query.filter.return_value.first.return_value = conversation
+        query.filter.return_value.order_by.return_value.all.return_value = [
+            conversation
+        ]
+        query.filter.return_value.order_by.return_value.offset.return_value.limit.return_value.all.return_value = []
+
+        endpoints = (
+            ("GET", "/conversations"),
+            ("GET", "/conversations/7"),
+            ("GET", "/conversations/7/messages"),
+            ("DELETE", "/conversations/7"),
+        )
+        with patch("app.rate_limit.time.time", return_value=100):
+            for index in range(60):
+                method, path = endpoints[index % len(endpoints)]
+                with self.subTest(request_number=index + 1, method=method, path=path):
+                    response = self.client.request(method, path)
+                    self.assertEqual(response.status_code, 200)
+
+            method, path = endpoints[0]
+            response = self.client.request(method, path)
+
+        self.assertEqual(response.status_code, 429)
+        self.assertGreater(int(response.headers["retry-after"]), 0)
+        self.assertEqual(conversation_limiter.calls, ["1"] * 61)
+
     def test_invalid_pagination_returns_422(self):
         for query in ("skip=-1", "limit=0", "limit=101"):
             with self.subTest(query=query):
@@ -272,6 +467,7 @@ class APIErrorHandlingTests(unittest.TestCase):
     def test_delete_conversation_preserves_success_response(self):
         conversation = Conversation(
             id=7,
+            conversation_id=7,
             question="question",
             answer="answer",
             created_at=datetime.now(UTC),
@@ -328,7 +524,7 @@ class APIErrorHandlingTests(unittest.TestCase):
         self.assertEqual(response.json()["error"]["code"], "internal_error")
         self.assertNotIn(private_detail, response.text)
 
-    def test_unexpected_gemini_error_log_includes_traceback(self):
+    def test_unexpected_gemini_error_log_excludes_exception_details(self):
         private_detail = "sensitive-provider-detail"
 
         with (
@@ -343,7 +539,7 @@ class APIErrorHandlingTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.json()["error"]["code"], "internal_error")
-        self.assertIn(private_detail, "\n".join(captured.output))
+        self.assertNotIn(private_detail, "\n".join(captured.output))
 
 
 if __name__ == "__main__":

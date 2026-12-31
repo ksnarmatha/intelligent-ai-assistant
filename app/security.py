@@ -18,7 +18,26 @@ password_hash = PasswordHash.recommended()
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
+if not JWT_SECRET_KEY:
+    raise RuntimeError("JWT_SECRET_KEY environment variable is required")
+if len(JWT_SECRET_KEY.encode("utf-8")) < 32:
+    raise RuntimeError("JWT_SECRET_KEY must be at least 32 bytes after UTF-8 encoding")
+if JWT_ALGORITHM != "HS256":
+    raise RuntimeError("JWT_ALGORITHM must be HS256")
+
+try:
+    ACCESS_TOKEN_EXPIRE_MINUTES = int(
+        os.getenv(
+            "JWT_ACCESS_TOKEN_EXPIRE_MINUTES",
+            os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"),
+        )
+    )
+except ValueError:
+    raise RuntimeError(
+        "JWT_ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer"
+    ) from None
+if ACCESS_TOKEN_EXPIRE_MINUTES < 1:
+    raise RuntimeError("JWT_ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer")
 bearer_scheme = HTTPBearer(auto_error=False)
 
 

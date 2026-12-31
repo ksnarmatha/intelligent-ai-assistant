@@ -21,6 +21,7 @@ from sqlalchemy.pool import StaticPool
 from app import main
 from app.database import Base, get_db
 from app.models import Conversation
+from app.rate_limit import get_rate_limit_service
 
 
 class AuthenticationDatabaseIntegrationTests(unittest.TestCase):
@@ -38,6 +39,13 @@ class AuthenticationDatabaseIntegrationTests(unittest.TestCase):
                 yield session
 
         main.app.dependency_overrides[get_db] = override_get_db
+        main.app.dependency_overrides[get_rate_limit_service] = lambda: SimpleNamespace(
+            check_registration=lambda request: None,
+            check_login=lambda request, email: None,
+            record_login_failure=lambda http_request, email: None,
+            check_ask=lambda user_id: None,
+            check_conversation=lambda user_id: None,
+        )
         self.token_count_patcher = patch.object(
             main.client.models,
             "count_tokens",
@@ -65,6 +73,68 @@ class AuthenticationDatabaseIntegrationTests(unittest.TestCase):
         return registration.json()["id"], {
             "Authorization": f"Bearer {login.json()['access_token']}"
         }
+
+    def create_conversation_thread(self, user_id):
+        with self.session_factory() as session:
+            root = Conversation(
+                question="Root question",
+                answer="Root answer",
+                user_id=user_id,
+            )
+            session.add(root)
+            session.flush()
+            root.conversation_id = root.id
+            child = Conversation(
+                question="Follow-up question",
+                answer="Follow-up answer",
+                user_id=user_id,
+                conversation_id=root.id,
+            )
+            session.add(child)
+            session.flush()
+            root_id = root.id
+            child_id = child.id
+            session.commit()
+        return root_id, child_id
+
+    def test_unauthenticated_user_cannot_access_conversation_messages(self):
+        user_id, _ = self.register_and_login("messages-owner@example.com")
+        root_id, _ = self.create_conversation_thread(user_id)
+
+        response = self.client.get(f"/conversations/{root_id}/messages")
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_user_cannot_access_another_users_conversation_messages(self):
+        owner_id, _ = self.register_and_login("messages-owner@example.com")
+        _, other_user_headers = self.register_and_login("messages-other@example.com")
+        root_id, _ = self.create_conversation_thread(owner_id)
+
+        response = self.client.get(
+            f"/conversations/{root_id}/messages",
+            headers=other_user_headers,
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["error"]["code"], "not_found")
+
+    def test_owner_can_access_conversation_messages(self):
+        user_id, headers = self.register_and_login("messages-owner@example.com")
+        root_id, _ = self.create_conversation_thread(user_id)
+
+        response = self.client.get(
+            f"/conversations/{root_id}/messages",
+            headers=headers,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [(message["question"], message["answer"]) for message in response.json()],
+            [
+                ("Root question", "Root answer"),
+                ("Follow-up question", "Follow-up answer"),
+            ],
+        )
 
     def test_registration_login_and_conversations_are_isolated_by_owner(self):
         alice_id, alice_headers = self.register_and_login("alice@example.com")
@@ -151,6 +221,41 @@ class AuthenticationDatabaseIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(bob_read.status_code, 200)
         self.assertEqual(bob_read.json()["question"], "Bob's question")
+
+    def test_delete_child_message_returns_not_found_without_deleting_thread(self):
+        user_id, headers = self.register_and_login("child-delete@example.com")
+        with self.session_factory() as session:
+            root = Conversation(
+                question="Root question",
+                answer="Root answer",
+                user_id=user_id,
+            )
+            session.add(root)
+            session.flush()
+            root.conversation_id = root.id
+            child = Conversation(
+                question="Child question",
+                answer="Child answer",
+                user_id=user_id,
+                conversation_id=root.id,
+            )
+            session.add(child)
+            session.flush()
+            root_id = root.id
+            child_id = child.id
+            session.commit()
+
+        response = self.client.delete(
+            f"/conversations/{child_id}",
+            headers=headers,
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["error"]["code"], "not_found")
+
+        with self.session_factory() as session:
+            self.assertIsNotNone(session.get(Conversation, root_id))
+            self.assertIsNotNone(session.get(Conversation, child_id))
 
     def test_follow_up_context_persists_across_client_restart_and_is_thread_scoped(
         self,

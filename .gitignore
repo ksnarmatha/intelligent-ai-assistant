@@ -1,7 +1,18 @@
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .idea/
 .vscode/
+
+# Local audit and security review reports
+CONVERSATION_API_SECURITY_AUDIT.txt
+LOGIN_FAILURE_RATE_LIMIT_DESIGN.txt
+M7_FINAL_AUDIT.txt
+M7_FINAL_SECURITY_DEPLOYMENT_AUDIT.txt
+RATE_LIMITING_ARCHITECTURE_REVIEW.txt
+UPSTASH_RATE_LIMITING_INSPECTION_REPORT.txt
+UPSTASH_RATE_LIMITING_SECURITY_AUDIT.txt

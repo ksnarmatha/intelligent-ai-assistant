@@ -1,4 +1,5 @@
 import os
+import runpy
 import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -19,9 +20,10 @@ os.environ.setdefault("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
 import jwt
 from fastapi.testclient import TestClient
 
-from app import main
+from app import main, security
 from app.database import get_db
 from app.models import Conversation, User
+from app.rate_limit import get_rate_limit_service
 from app.security import (
     JWT_ALGORITHM,
     _get_jwt_secret,
@@ -45,6 +47,23 @@ class AuthenticationTests(unittest.TestCase):
             yield self.db
 
         main.app.dependency_overrides[get_db] = override_get_db
+        self.rate_limit_events = []
+        self.rate_limits = SimpleNamespace(
+            check_registration=lambda request: self.rate_limit_events.append(
+                "rate_limit"
+            ),
+            check_login=lambda request, email: self.rate_limit_events.append(
+                "rate_limit"
+            ),
+            record_login_failure=lambda http_request, email: (
+                self.rate_limit_events.append("login_failure")
+            ),
+            check_ask=lambda user_id: self.rate_limit_events.append("rate_limit"),
+            check_conversation=lambda user_id: self.rate_limit_events.append(
+                "conversation_rate_limit"
+            ),
+        )
+        main.app.dependency_overrides[get_rate_limit_service] = lambda: self.rate_limits
         self.db.flush.side_effect = lambda: setattr(
             self.db.add.call_args.args[0], "id", 31
         )
@@ -73,6 +92,107 @@ class AuthenticationTests(unittest.TestCase):
 
     def auth_headers(self, user_id=7):
         return {"Authorization": f"Bearer {create_access_token({'sub': str(user_id)})}"}
+
+    def test_registration_rate_limit_runs_before_database_and_password_hashing(self):
+        events = self.rate_limit_events
+        self.user_query.filter.return_value.first.return_value = None
+        self.db.query.side_effect = lambda model: (
+            events.append("database"),
+            self.user_query,
+        )[1]
+        self.db.refresh.side_effect = lambda user: setattr(user, "id", 21)
+        self.rate_limits.check_registration = lambda request: events.append(
+            "rate_limit"
+        )
+
+        with patch(
+            "app.main.hash_password",
+            side_effect=lambda password: events.append("hash") or "hashed-password",
+        ):
+            response = self.client.post(
+                "/auth/register",
+                json={
+                    "email": "alice@example.com",
+                    "password": "correct-password",
+                },
+            )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(events[:3], ["rate_limit", "database", "hash"])
+
+    def test_registration_rate_limit_denial_prevents_database_and_hashing(self):
+        def deny_registration(request):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests.",
+                headers={"Retry-After": "12"},
+            )
+
+        self.rate_limits.check_registration = deny_registration
+
+        with patch("app.main.hash_password") as hash_password:
+            response = self.client.post(
+                "/auth/register",
+                json={
+                    "email": "alice@example.com",
+                    "password": "correct-password",
+                },
+            )
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.headers["retry-after"], "12")
+        self.db.query.assert_not_called()
+        hash_password.assert_not_called()
+
+    def test_login_rate_limit_runs_before_database_and_password_verification(self):
+        events = self.rate_limit_events
+        self.user_query.filter.return_value.first.return_value = self.make_user()
+        self.db.query.side_effect = lambda model: (
+            events.append("database"),
+            self.user_query,
+        )[1]
+        self.rate_limits.check_login = lambda request, email: events.append(
+            "rate_limit"
+        )
+
+        with patch(
+            "app.main.verify_password",
+            side_effect=lambda password, hashed: events.append("verify") or True,
+        ):
+            response = self.client.post(
+                "/auth/login",
+                json={
+                    "email": "alice@example.com",
+                    "password": "correct-password",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(events[:3], ["rate_limit", "database", "verify"])
+
+    def test_login_rate_limit_denial_prevents_database_and_password_verification(self):
+        def deny_login(request, email):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests.",
+                headers={"Retry-After": "9"},
+            )
+
+        self.rate_limits.check_login = deny_login
+
+        with patch("app.main.verify_password") as verify_password:
+            response = self.client.post(
+                "/auth/login",
+                json={
+                    "email": "alice@example.com",
+                    "password": "correct-password",
+                },
+            )
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.headers["retry-after"], "9")
+        self.db.query.assert_not_called()
+        verify_password.assert_not_called()
 
     def test_registration_creates_normalized_user_with_hashed_password(self):
         self.user_query.filter.return_value.first.return_value = None
@@ -153,6 +273,7 @@ class AuthenticationTests(unittest.TestCase):
         )
         self.assertEqual(claims["sub"], str(user.id))
         self.assertIn("exp", claims)
+        self.assertNotIn("login_failure", self.rate_limit_events)
 
     def test_login_uses_same_error_for_unknown_email_and_wrong_password(self):
         self.user_query.filter.return_value.first.return_value = None
@@ -173,6 +294,10 @@ class AuthenticationTests(unittest.TestCase):
             unknown_response.json()["error"]["message"],
             wrong_password_response.json()["error"]["message"],
         )
+        self.assertEqual(
+            self.rate_limit_events.count("login_failure"),
+            2,
+        )
 
     def test_inactive_account_cannot_log_in(self):
         self.user_query.filter.return_value.first.return_value = self.make_user(
@@ -188,6 +313,31 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(
             response.json()["error"]["message"], "Invalid email or password."
         )
+        self.assertEqual(
+            self.rate_limit_events.count("login_failure"),
+            1,
+        )
+
+    def test_login_redis_recording_failure_returns_generic_503(self):
+        self.user_query.filter.return_value.first.return_value = None
+
+        def fail_record(http_request, email):
+            raise HTTPException(
+                status_code=503,
+                detail="Rate limiting is temporarily unavailable.",
+            )
+
+        self.rate_limits.record_login_failure = fail_record
+
+        response = self.client.post(
+            "/auth/login",
+            json={
+                "email": "unknown@example.com",
+                "password": "correct-password",
+            },
+        )
+
+        self.assertEqual(response.status_code, 503)
 
     def test_valid_jwt_authenticates_user(self):
         user = self.make_user()
@@ -209,6 +359,64 @@ class AuthenticationTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "JWT_SECRET_KEY"),
         ):
             create_access_token({"sub": "7"})
+
+    def load_security_with_environment(self, environment):
+        with (
+            patch("dotenv.load_dotenv"),
+            patch.dict(os.environ, environment, clear=True),
+        ):
+            return runpy.run_path(security.__file__)
+
+    def test_jwt_secret_is_required_at_startup(self):
+        environment = os.environ.copy()
+        environment.pop("JWT_SECRET_KEY", None)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "JWT_SECRET_KEY environment variable is required"
+        ):
+            self.load_security_with_environment(environment)
+
+    def test_jwt_secret_shorter_than_32_utf8_bytes_is_rejected(self):
+        environment = os.environ.copy()
+        environment["JWT_SECRET_KEY"] = "x" * 31
+
+        with self.assertRaisesRegex(
+            RuntimeError, "JWT_SECRET_KEY must be at least 32 bytes"
+        ):
+            self.load_security_with_environment(environment)
+
+    def test_jwt_secret_of_32_utf8_bytes_is_accepted(self):
+        environment = os.environ.copy()
+        environment["JWT_SECRET_KEY"] = "é" * 16
+        environment["JWT_ALGORITHM"] = "HS256"
+
+        settings = self.load_security_with_environment(environment)
+
+        self.assertEqual(settings["JWT_ALGORITHM"], "HS256")
+
+    def test_unsupported_jwt_algorithm_is_rejected_at_startup(self):
+        environment = os.environ.copy()
+        environment["JWT_SECRET_KEY"] = "x" * 32
+        environment["JWT_ALGORITHM"] = "HS512"
+
+        with self.assertRaisesRegex(RuntimeError, "JWT_ALGORITHM must be HS256"):
+            self.load_security_with_environment(environment)
+
+    def test_jwt_expiry_setting_prefers_new_name_and_supports_legacy_name(self):
+        environment = os.environ.copy()
+        environment["JWT_ACCESS_TOKEN_EXPIRE_MINUTES"] = "45"
+        environment["ACCESS_TOKEN_EXPIRE_MINUTES"] = "12"
+
+        with patch.dict(os.environ, environment, clear=True):
+            settings = runpy.run_path(security.__file__)
+
+        self.assertEqual(settings["ACCESS_TOKEN_EXPIRE_MINUTES"], 45)
+
+        environment.pop("JWT_ACCESS_TOKEN_EXPIRE_MINUTES")
+        with patch.dict(os.environ, environment, clear=True):
+            settings = runpy.run_path(security.__file__)
+
+        self.assertEqual(settings["ACCESS_TOKEN_EXPIRE_MINUTES"], 12)
 
     def test_missing_invalid_expired_and_malformed_tokens_are_rejected(self):
         expired_token = jwt.encode(
