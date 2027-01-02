@@ -43,6 +43,7 @@ class AuthenticationDatabaseIntegrationTests(unittest.TestCase):
             check_registration=lambda request: None,
             check_login=lambda request, email: None,
             record_login_failure=lambda http_request, email: None,
+            reset_login_failures=lambda email: None,
             check_ask=lambda user_id: None,
             check_conversation=lambda user_id: None,
         )

@@ -20,6 +20,7 @@ from app.rate_limit import (
     LOGIN_ACCOUNT_CHECK_SCRIPT,
     LOGIN_ACCOUNT_FAILURE_COUNTER_PREFIX,
     LOGIN_FAILURE_RECORD_SCRIPT,
+    LOGIN_FAILURE_RESET_SCRIPT,
     redis_supports_required_version,
 )
 
@@ -50,6 +51,29 @@ class LoginFailureRedisIntegrationTests(unittest.TestCase):
 
     def tearDown(self):
         self.redis.delete(self.account_key, self.old_key)
+
+    def test_reset_existing_failure_counter(self):
+        self.redis.set(self.account_key, "5")
+        self.redis.pexpire(self.account_key, 900000)
+
+        result = self.redis.eval(
+            LOGIN_FAILURE_RESET_SCRIPT,
+            1,
+            self.account_key,
+        )
+
+        self.assertEqual(result, 1)
+        self.assertIsNone(self.redis.get(self.account_key))
+
+    def test_reset_missing_failure_counter(self):
+        result = self.redis.eval(
+            LOGIN_FAILURE_RESET_SCRIPT,
+            1,
+            self.account_key,
+        )
+
+        self.assertEqual(result, 0)
+        self.assertIsNone(self.redis.get(self.account_key))
 
     def test_missing_key_allows_authentication(self):
         result = self.redis.eval(

@@ -309,6 +309,7 @@ def login_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    rate_limits.reset_login_failures(str(request.email))
     return TokenResponse(access_token=create_access_token({"sub": str(user.id)}))
 
 

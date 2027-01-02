@@ -79,6 +79,19 @@ def _create_engine(url: URL, environ: Mapping[str, str]):
 DATABASE_URL = _database_url_from_env(os.environ)
 engine = _create_engine(DATABASE_URL, os.environ)
 
+MIGRATION_DATABASE_URL = (
+    _database_url_from_env(
+        {
+            **os.environ,
+            "DATABASE_URL": os.environ["MIGRATION_DATABASE_URL"],
+        }
+    )
+    if os.environ.get("MIGRATION_DATABASE_URL")
+    else DATABASE_URL
+)
+
+migration_engine = _create_engine(MIGRATION_DATABASE_URL, os.environ)
+
 SessionLocal = sessionmaker(
     autocommit=False,
     autoflush=False,

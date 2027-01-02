@@ -58,6 +58,9 @@ class AuthenticationTests(unittest.TestCase):
             record_login_failure=lambda http_request, email: (
                 self.rate_limit_events.append("login_failure")
             ),
+            reset_login_failures=lambda email: self.rate_limit_events.append(
+                "reset_login_failures"
+            ),
             check_ask=lambda user_id: self.rate_limit_events.append("rate_limit"),
             check_conversation=lambda user_id: self.rate_limit_events.append(
                 "conversation_rate_limit"
@@ -144,7 +147,7 @@ class AuthenticationTests(unittest.TestCase):
         self.db.query.assert_not_called()
         hash_password.assert_not_called()
 
-    def test_login_rate_limit_runs_before_database_and_password_verification(self):
+    def test_login_rate_limit_and_reset_run_in_required_order(self):
         events = self.rate_limit_events
         self.user_query.filter.return_value.first.return_value = self.make_user()
         self.db.query.side_effect = lambda model: (
@@ -155,9 +158,15 @@ class AuthenticationTests(unittest.TestCase):
             "rate_limit"
         )
 
-        with patch(
-            "app.main.verify_password",
-            side_effect=lambda password, hashed: events.append("verify") or True,
+        with (
+            patch(
+                "app.main.verify_password",
+                side_effect=lambda password, hashed: events.append("verify") or True,
+            ),
+            patch(
+                "app.main.create_access_token",
+                side_effect=lambda data: events.append("create_token") or "test-token",
+            ),
         ):
             response = self.client.post(
                 "/auth/login",
@@ -168,7 +177,16 @@ class AuthenticationTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(events[:3], ["rate_limit", "database", "verify"])
+        self.assertEqual(
+            events,
+            [
+                "rate_limit",
+                "database",
+                "verify",
+                "reset_login_failures",
+                "create_token",
+            ],
+        )
 
     def test_login_rate_limit_denial_prevents_database_and_password_verification(self):
         def deny_login(request, email):
@@ -274,6 +292,7 @@ class AuthenticationTests(unittest.TestCase):
         self.assertEqual(claims["sub"], str(user.id))
         self.assertIn("exp", claims)
         self.assertNotIn("login_failure", self.rate_limit_events)
+        self.assertIn("reset_login_failures", self.rate_limit_events)
 
     def test_login_uses_same_error_for_unknown_email_and_wrong_password(self):
         self.user_query.filter.return_value.first.return_value = None
@@ -298,6 +317,7 @@ class AuthenticationTests(unittest.TestCase):
             self.rate_limit_events.count("login_failure"),
             2,
         )
+        self.assertNotIn("reset_login_failures", self.rate_limit_events)
 
     def test_inactive_account_cannot_log_in(self):
         self.user_query.filter.return_value.first.return_value = self.make_user(
@@ -317,6 +337,30 @@ class AuthenticationTests(unittest.TestCase):
             self.rate_limit_events.count("login_failure"),
             1,
         )
+        self.assertNotIn("reset_login_failures", self.rate_limit_events)
+
+    def test_login_reset_failure_returns_generic_503_without_jwt(self):
+        self.user_query.filter.return_value.first.return_value = self.make_user()
+
+        def fail_reset(email):
+            raise HTTPException(
+                status_code=503,
+                detail="Rate limiting is temporarily unavailable.",
+            )
+
+        self.rate_limits.reset_login_failures = fail_reset
+
+        with patch("app.main.create_access_token") as create_access_token:
+            response = self.client.post(
+                "/auth/login",
+                json={
+                    "email": "alice@example.com",
+                    "password": "correct-password",
+                },
+            )
+
+        self.assertEqual(response.status_code, 503)
+        create_access_token.assert_not_called()
 
     def test_login_redis_recording_failure_returns_generic_503(self):
         self.user_query.filter.return_value.first.return_value = None

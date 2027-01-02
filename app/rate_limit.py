@@ -228,6 +228,10 @@ end
 return {exact_count, ttl_ms}
 """
 
+LOGIN_FAILURE_RESET_SCRIPT = r"""
+return redis.call('DEL', KEYS[1])
+"""
+
 
 class LimitResponse(Protocol):
     allowed: bool
@@ -408,6 +412,30 @@ class RateLimitService:
             _generic_503()
 
         _parse_failure_record_result(result)
+
+    def reset_login_failures(self, email: str) -> None:
+        if self._redis_client is None:
+            _generic_503()
+
+        account_key = (
+            f"{LOGIN_ACCOUNT_FAILURE_COUNTER_PREFIX}:{self.account_identifier(email)}"
+        )
+
+        try:
+            result = self._redis_client.eval(
+                LOGIN_FAILURE_RESET_SCRIPT,
+                [account_key],
+                [],
+            )
+        except Exception as error:  # noqa: BLE001
+            logger.error(
+                "Login failure counter reset failed (%s)",
+                type(error).__name__,
+            )
+            _generic_503()
+
+        if type(result) is not int or result not in (0, 1):
+            _generic_503()
 
     def check_ask(self, user_id: int) -> None:
         identifier = str(user_id)

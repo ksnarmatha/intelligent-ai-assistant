@@ -331,6 +331,72 @@ class RateLimitServiceTests(unittest.TestCase):
                     service.record_login_failure(make_request(), "alice@example.com")
                 self.assertEqual(raised.exception.status_code, 503)
 
+    def test_reset_login_failures_accepts_exact_integer_zero_or_one(self):
+        for redis_result in (0, 1):
+            with self.subTest(redis_result=redis_result):
+                redis_client = Mock()
+                redis_client.eval.return_value = redis_result
+                service = make_service(redis_client=redis_client)
+
+                service.reset_login_failures("alice@example.com")
+
+                redis_client.eval.assert_called_once()
+                args = redis_client.eval.call_args.args
+                self.assertEqual(args[2], [])
+                self.assertIn(LOGIN_ACCOUNT_FAILURE_COUNTER_PREFIX, args[1][0])
+                self.assertIn("email-hmac:", args[1][0])
+                self.assertNotIn("alice@example.com", args[1][0])
+
+    def test_reset_login_failures_rejects_malformed_results(self):
+        malformed_results = (
+            None,
+            True,
+            0.0,
+            2,
+            -1,
+            "0",
+            b"1",
+            [0],
+            (1,),
+        )
+
+        for result in malformed_results:
+            with self.subTest(result=result):
+                redis_client = Mock()
+                redis_client.eval.return_value = result
+                service = make_service(redis_client=redis_client)
+
+                with self.assertRaises(HTTPException) as raised:
+                    service.reset_login_failures("alice@example.com")
+
+                self.assertEqual(raised.exception.status_code, 503)
+
+    def test_reset_login_failures_redis_error_returns_generic_503(self):
+        redis_client = Mock()
+        redis_client.eval.side_effect = RuntimeError("private redis detail")
+        service = make_service(redis_client=redis_client)
+
+        with (
+            self.assertLogs("app.rate_limit", level="ERROR") as captured,
+            self.assertRaises(HTTPException) as raised,
+        ):
+            service.reset_login_failures("alice@example.com")
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(
+            raised.exception.detail,
+            "Rate limiting is temporarily unavailable.",
+        )
+        self.assertNotIn("private redis detail", "\n".join(captured.output))
+
+    def test_reset_login_failures_missing_redis_returns_generic_503(self):
+        service = make_service(redis_client=None)
+
+        with self.assertRaises(HTTPException) as raised:
+            service.reset_login_failures("alice@example.com")
+
+        self.assertEqual(raised.exception.status_code, 503)
+
     def test_record_login_failure_result_container_subclasses_are_rejected(self):
         class ResultList(list):
             pass
